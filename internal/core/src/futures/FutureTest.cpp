@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 #include "futures/Future.h"
+#include "futures/Executor.h"
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <stdlib.h>
 #include <mutex>
@@ -310,4 +311,36 @@ TEST(Futures, ConsumeAndDestroyDuringNotification) {
     future.reset();
     state.finish.signal();
     executor.join();
+}
+
+TEST(Futures, SharedExecutorHighPriorityOvertakesQueuedRegularWork) {
+    folly::CPUThreadPoolExecutor executor(
+        1, folly::CPUThreadPoolExecutor::makeDefaultPriorityQueue(3));
+    FutureTestEvent started, release;
+    executor.add([&] {
+        started.signal();
+        EXPECT_TRUE(release.wait());
+    });
+    EXPECT_TRUE(started.wait());
+    std::atomic<int> sequence{0};
+    auto regular = Future<int>::async(
+        &executor,
+        milvus::futures::ExecutePriority::HIGH,
+        [&](folly::CancellationToken) { return new int(++sequence); });
+    auto requery = Future<int>::async(
+        &executor, folly::Executor::HI_PRI, [&](folly::CancellationToken) {
+            return new int(++sequence);
+        });
+    release.signal();
+    executor.join();
+    auto [requery_result, requery_status] = requery->leakyGet();
+    auto [regular_result, regular_status] = regular->leakyGet();
+    EXPECT_EQ(requery_status.error_code, milvus::Success);
+    EXPECT_EQ(regular_status.error_code, milvus::Success);
+    ASSERT_NE(requery_result, nullptr);
+    ASSERT_NE(regular_result, nullptr);
+    EXPECT_EQ(*static_cast<int*>(requery_result), 1);
+    EXPECT_EQ(*static_cast<int*>(regular_result), 2);
+    delete static_cast<int*>(requery_result);
+    delete static_cast<int*>(regular_result);
 }

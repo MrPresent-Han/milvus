@@ -15,7 +15,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/util/conc"
 	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
-	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v2/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/metricsinfo"
@@ -45,14 +44,9 @@ func newScheduler(policy schedulePolicy) Scheduler {
 		regularCounter: schedulerCounter{},
 		lifetime:       lifetime.NewLifetime(lifetime.Initializing),
 	}
-	cfg := &paramtable.Get().QueryNodeCfg
-	if cfg.RequeryPoolEnabled.GetAsBool() {
-		concurrency := cfg.RequeryPoolConcurrency.GetAsInt()
-		log.Info("query node use dedicated Requery scheduler", zap.Int("effective_cpus", hardware.GetCPUNum()), zap.Int("concurrency", concurrency))
-		s.requeryPolicy = newFIFOPolicy()
-		s.requeryExecChan = make(chan *queuedTask)
-		s.requeryPool = conc.NewPool[any](concurrency, conc.WithPreAlloc(true))
-	}
+	s.requeryPolicy = newFIFOPolicy()
+	s.execDoneChan = make(chan *conc.Pool[any], s.pool.Cap()+s.gpuPool.Cap())
+	log.Info("query node use shared pool with strict Requery priority", zap.Int("concurrency", maxReadConcurrency))
 	return s
 }
 
@@ -81,11 +75,10 @@ type scheduler struct {
 
 	regularCounter schedulerCounter
 
-	requeryPolicy   schedulePolicy
-	requeryExecChan chan *queuedTask
-	requeryPool     *conc.Pool[any]
-	requeryHead     *queuedTask
-	requeryCounter  schedulerCounter
+	requeryPolicy  schedulePolicy
+	execDoneChan   chan *conc.Pool[any]
+	requeryHead    *queuedTask
+	requeryCounter schedulerCounter
 }
 
 // Add a new task into scheduler,
@@ -122,10 +115,6 @@ func (s *scheduler) Start() {
 
 	// Start a background task executing loop.
 	go s.exec()
-	if s.requeryPool != nil {
-		s.wg.Add(1)
-		go s.execRequery()
-	}
 
 	// Begin to schedule tasks.
 	go s.schedule()
@@ -141,9 +130,6 @@ func (s *scheduler) Stop() {
 	close(s.receiveChan)
 	// wait workers quit
 	s.wg.Wait()
-	if s.requeryPool != nil {
-		s.requeryPool.Release()
-	}
 	if s.pool != nil {
 		s.pool.Release()
 	}
@@ -156,36 +142,36 @@ func (s *scheduler) Stop() {
 func (s *scheduler) schedule() {
 	defer s.wg.Done()
 	defer close(s.execChan)
-	if s.requeryPool != nil {
-		defer close(s.requeryExecChan)
-	}
 	receiveChan := s.receiveChan
-	var task *queuedTask
-	var requeryTask *queuedTask
+	var task, requeryTask *queuedTask
+	available, gpuAvailable := s.pool.Cap(), s.gpuPool.Cap()
 	for {
 		s.setupReadyLenMetric()
-
+		now := time.Now()
+		task, _, _ = s.setupExecListener(task, now, s.policy, &s.regularCounter, &s.head, s.execChan)
+		requeryTask, _, _ = s.setupExecListener(requeryTask, now,
+			s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.execChan)
+		// Select only when a worker is available. A blocked Submit must not
+		// reserve the next CPU worker for a regular task ahead of Requery.
 		var execChan chan *queuedTask
 		var execTask *queuedTask
-		nq := int64(0)
-		now := time.Now()
-		task, nq, execChan = s.setupExecListener(task, now, s.policy, &s.regularCounter, &s.head, s.execChan)
-		if task.valid() {
+		if requeryTask.valid() && ((requeryTask.IsGpuIndex() && gpuAvailable > 0) || (!requeryTask.IsGpuIndex() && available > 0)) {
+			execTask = requeryTask
+		} else if task.valid() && ((task.IsGpuIndex() && gpuAvailable > 0) || (!task.IsGpuIndex() && available > 0)) {
 			execTask = task
 		}
-		var requeryChan chan *queuedTask
-		var requeryNQ int64
-		if s.requeryPool != nil {
-			requeryTask, requeryNQ, requeryChan = s.setupExecListener(requeryTask, now,
-				s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+		var selectedPool *conc.Pool[any]
+		var selectedNQ int64
+		if execTask.valid() {
+			execChan = s.execChan
+			selectedPool = s.getPool(execTask.Task)
+			selectedNQ = execTask.countedNQ()
 		}
-		// Closing admission drains both queues through the same multiplexed
-		// select: a saturated regular pool must not hold up Requery shutdown.
-		if receiveChan == nil && !task.valid() && !requeryTask.valid() {
-			log.Info("all task put into exeChan, schedule worker exit")
+		// Drain both queues and all completions before closing the worker loop.
+		if receiveChan == nil && !task.valid() && !requeryTask.valid() && available == s.pool.Cap() && gpuAvailable == s.gpuPool.Cap() {
+			log.Info("all tasks completed, schedule worker exit")
 			return
 		}
-
 		select {
 		case req, ok := <-receiveChan:
 			// The select may have blocked for long, on an idle node until
@@ -200,16 +186,25 @@ func (s *scheduler) schedule() {
 			// Receive add operation request and return the process result.
 			// And consume recv chan as much as possible.
 			s.consumeRecvChan(req, maxReceiveChanBatchConsumeNum, now)
+		case pool := <-s.execDoneChan:
+			if pool == s.gpuPool {
+				gpuAvailable++
+			} else {
+				available++
+			}
 		case execChan <- execTask:
-			// Task sent, drop the ownership of sent task.
-			// Update waiting task counter.
-			s.regularCounter.updateWaitingTaskCounter(-1, -nq)
-			// And produce new task into execChan as much as possible. The
-			// select may have blocked for long: take the time again.
-			task = s.produceExecChan(time.Now(), s.policy, &s.regularCounter, &s.head, s.execChan)
-		case requeryChan <- requeryTask:
-			s.requeryCounter.updateWaitingTaskCounter(-1, -requeryNQ)
-			requeryTask = s.produceExecChan(time.Now(), s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+			if selectedPool == s.gpuPool {
+				gpuAvailable--
+			} else {
+				available--
+			}
+			if execTask == requeryTask {
+				s.requeryCounter.updateWaitingTaskCounter(-1, -selectedNQ)
+				requeryTask, s.requeryHead = nil, nil
+			} else {
+				s.regularCounter.updateWaitingTaskCounter(-1, -selectedNQ)
+				task, s.head = nil, nil
+			}
 		}
 	}
 }
@@ -240,7 +235,7 @@ func (s *scheduler) consumeRecvChan(req addTaskReq, limit int, now time.Time) {
 
 // admitTask routes admission with independent waiting counters and staged heads.
 func (s *scheduler) admitTask(req addTaskReq, regularLimit int64, now time.Time) bool {
-	if s.requeryPool != nil && contextutil.GetQueryLabel(req.task.Context()) == metrics.ReQueryLabel {
+	if s.requeryPolicy != nil && contextutil.GetQueryLabel(req.task.Context()) == metrics.ReQueryLabel {
 		return s.handleAddRequeryTaskRequest(req, regularLimit, now)
 	}
 	return s.handleAddRegularTaskRequest(req, regularLimit, now)
@@ -296,30 +291,6 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 	return maxWaitTaskNum <= 0 || counter.GetWaitingTaskTotal() < maxWaitTaskNum
 }
 
-// produceExecChan produce task from scheduler into exec chan as much as possible
-func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) *queuedTask {
-	var task *queuedTask
-	for {
-		var execChan chan *queuedTask
-		var execTask *queuedTask
-		nq := int64(0)
-		task, nq, execChan = s.setupExecListener(task, now, policy, counter, head, readyChan)
-		if task.valid() {
-			execTask = task
-		}
-
-		select {
-		case execChan <- execTask:
-			// Update waiting task counter.
-			counter.updateWaitingTaskCounter(-1, -nq)
-			// Task sent, drop the ownership of sent task.
-			task = nil
-		default:
-			return task
-		}
-	}
-}
-
 // exec exec the ready task in background continuously.
 func (s *scheduler) exec() {
 	defer s.wg.Done()
@@ -331,23 +302,9 @@ func (s *scheduler) exec() {
 			return
 		}
 
-		s.getPool(queued.Task).Submit(func() (any, error) {
-			return s.processTask(queued)
-		})
-	}
-}
-
-func (s *scheduler) execRequery() {
-	defer s.wg.Done()
-	log.Info("start Requery execute loop")
-	for {
-		queued, ok := <-s.requeryExecChan
-		if !ok {
-			log.Info("scheduler requeryExecChan closed, worker exit")
-			return
-		}
-
-		s.requeryPool.Submit(func() (any, error) {
+		pool := s.getPool(queued.Task)
+		pool.Submit(func() (any, error) {
+			defer func() { s.execDoneChan <- pool }()
 			return s.processTask(queued)
 		})
 	}
@@ -579,7 +536,7 @@ func (s *scheduler) recordReadTaskQueueDuration(task *queuedTask, now time.Time,
 // Public counters include both queues; admission uses separate counters.
 func (s *scheduler) GetWaitingTaskTotal() int64 {
 	count := s.regularCounter.GetWaitingTaskTotal()
-	if s.requeryPool != nil {
+	if s.requeryPolicy != nil {
 		count += s.requeryCounter.GetWaitingTaskTotal()
 	}
 	return count
@@ -587,7 +544,7 @@ func (s *scheduler) GetWaitingTaskTotal() int64 {
 
 func (s *scheduler) GetWaitingTaskTotalNQ() int64 {
 	nq := s.regularCounter.GetWaitingTaskTotalNQ()
-	if s.requeryPool != nil {
+	if s.requeryPolicy != nil {
 		nq += s.requeryCounter.GetWaitingTaskTotalNQ()
 	}
 	return nq

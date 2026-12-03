@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"strconv"
 	"testing"
 	"time"
 
@@ -12,8 +11,8 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querynodev2/collector"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
+	"github.com/milvus-io/milvus/pkg/v2/util/conc"
 	"github.com/milvus-io/milvus/pkg/v2/util/contextutil"
-	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -30,87 +29,12 @@ func configureRequeryPoolTest(t *testing.T) {
 	t.Cleanup(func() { getParams.UnPatch() })
 	cfg := &pt.QueryNodeCfg
 	for key, value := range map[string]string{
-		cfg.RequeryPoolEnabled.Key:     "true",
-		cfg.RequeryPoolConcurrency.Key: strconv.FormatFloat(0.5/float64(max(1, hardware.GetCPUNum())), 'g', -1, 64),
-		cfg.MaxReadConcurrency.Key:     "0.001", // Clamped to one worker.
-		cfg.MaxUnsolvedQueueSize.Key:   "1",
-		cfg.MaxQueueWaitRatio.Key:      "0",
+		cfg.MaxReadConcurrency.Key:   "0.001", // Clamped to one worker.
+		cfg.MaxUnsolvedQueueSize.Key: "1",
+		cfg.MaxQueueWaitRatio.Key:    "0",
 	} {
 		require.NoError(t, pt.Save(key, value))
 		t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
-	}
-}
-
-func TestRequeryPoolDisabled(t *testing.T) {
-	configureRequeryPoolTest(t)
-	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.RequeryPoolEnabled.Key, "false"))
-	for _, policy := range []string{schedulePolicyNameFIFO, schedulePolicyNameUserTaskPolling} {
-		s := NewScheduler(policy)
-		require.IsType(t, &scheduler{}, s)
-		require.Nil(t, s.(*scheduler).requeryPool)
-		s.Stop()
-	}
-}
-
-func TestRequeryPoolIndependentDispatchAndAdmission(t *testing.T) {
-	for _, blockedLabel := range []string{metrics.QueryLabel, metrics.ReQueryLabel} {
-		t.Run(blockedLabel, func(t *testing.T) {
-			configureRequeryPoolTest(t)
-			s := NewScheduler(schedulePolicyNameFIFO).(*scheduler)
-			require.NotNil(t, s.gpuPool)
-			s.Start()
-			release := make(chan struct{})
-			t.Cleanup(func() {
-				close(release)
-				s.Stop()
-			})
-
-			blockedPool, blockedCounter := s.pool, &s.regularCounter
-			otherLabel := metrics.ReQueryLabel
-			if blockedLabel == metrics.ReQueryLabel {
-				blockedPool, blockedCounter, otherLabel = s.requeryPool, &s.requeryCounter, metrics.QueryLabel
-			}
-			newTask := func(label string, execute func(context.Context) error) Task {
-				return newMockTask(mockTaskConfig{
-					ctx:         contextutil.WithQueryLabel(context.Background(), label),
-					executeCost: time.Nanosecond,
-					execution:   execute,
-				})
-			}
-			started := make(chan struct{})
-			require.NoError(t, s.Add(newTask(blockedLabel, func(context.Context) error {
-				close(started)
-				<-release
-				return nil
-			})))
-			select {
-			case <-started:
-			case <-time.After(5 * time.Second):
-				t.Fatal("first task did not start")
-			}
-			// The second task blocks this pool's submit loop; the third
-			// fills its sole waiting slot, including the staged head.
-			require.NoError(t, s.Add(newTask(blockedLabel, nil)))
-			require.Eventually(t, func() bool { return blockedPool.Waiting() == 1 }, 5*time.Second, time.Millisecond)
-			require.NoError(t, s.Add(newTask(blockedLabel, nil)))
-			require.Eventually(t, func() bool { return blockedCounter.GetWaitingTaskTotal() == 1 }, 5*time.Second, time.Millisecond)
-			require.ErrorIs(t, s.Add(newTask(blockedLabel, nil)), merr.ErrServiceTooManyRequests)
-
-			finished := make(chan struct{})
-			require.NoError(t, s.Add(newTask(otherLabel, func(context.Context) error {
-				close(finished)
-				return nil
-			})))
-			select {
-			case <-finished:
-			case <-time.After(5 * time.Second):
-				t.Fatal("other pool was blocked by the saturated pool")
-			}
-
-			ctx, cancel := context.WithCancel(contextutil.WithQueryLabel(context.Background(), metrics.ReQueryLabel))
-			cancel()
-			require.ErrorIs(t, s.Add(newMockTask(mockTaskConfig{ctx: ctx})), context.Canceled)
-		})
 	}
 }
 
@@ -129,46 +53,6 @@ func TestRequeryPoolAggregateCounters(t *testing.T) {
 	require.Equal(t, float64(10), testutil.ToFloat64(metrics.QueryNodeReadTaskReadyNQ.WithLabelValues(paramtable.GetStringNodeID())))
 	s.regularCounter.updateWaitingTaskCounter(-2, -7)
 	s.requeryCounter.updateWaitingTaskCounter(-3, -3)
-}
-
-func TestRequeryPoolExecutionMetrics(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
-			configureRequeryPoolTest(t)
-			pt := paramtable.Get()
-			require.NoError(t, pt.Save(pt.QueryNodeCfg.RequeryPoolEnabled.Key, strconv.FormatBool(enabled)))
-			s := NewScheduler(schedulePolicyNameFIFO).(*scheduler)
-			s.Start()
-			defer s.Stop()
-			nodeID := paramtable.GetStringNodeID()
-			for _, label := range []string{metrics.QueryLabel, metrics.ReQueryLabel} {
-				queueBefore := readTaskQueueDurationCount(readTaskQueueOutcomeScheduled)
-				allBefore := readTaskExecuteDurationCount(metrics.SuccessLabel)
-				var concurrency float64
-				task := newMockTask(mockTaskConfig{
-					ctx:         contextutil.WithQueryLabel(context.Background(), label),
-					executeCost: time.Nanosecond,
-					execution: func(context.Context) error {
-						concurrency = testutil.ToFloat64(metrics.QueryNodeReadTaskConcurrency.WithLabelValues(nodeID))
-						return nil
-					},
-				}).(*MockTask)
-				require.NoError(t, s.Add(task))
-				select {
-				case err := <-task.notifier:
-					require.NoError(t, err)
-				case <-time.After(5 * time.Second):
-					t.Fatal("dispatched task did not complete")
-				}
-				require.Equal(t, float64(1), concurrency)
-				require.Equal(t, queueBefore+1, readTaskQueueDurationCount(readTaskQueueOutcomeScheduled))
-				require.Equal(t, allBefore+1, readTaskExecuteDurationCount(metrics.SuccessLabel))
-				require.Eventually(t, func() bool {
-					return testutil.ToFloat64(metrics.QueryNodeReadTaskConcurrency.WithLabelValues(nodeID)) == 0
-				}, time.Second, time.Millisecond)
-			}
-		})
-	}
 }
 
 func TestRequeryPoolUsesSharedQueueSizeSetting(t *testing.T) {
@@ -294,4 +178,69 @@ func TestRequeryPoolStopDrainsBothQueues(t *testing.T) {
 	require.Zero(t, s.GetWaitingTaskTotalNQ())
 	require.Zero(t, collector.Counter.Get(metricsinfo.ReadyQueueType))
 	require.Error(t, s.Add(newMockTask(mockTaskConfig{})))
+}
+
+// Both task kinds may use every worker. Once saturated, queued Requery must
+// overtake regular work when a worker completes, without an extra reserved pool.
+func TestSharedPoolRequeryPriority(t *testing.T) {
+	for _, label := range []string{metrics.QueryLabel, metrics.ReQueryLabel} {
+		t.Run(label, func(t *testing.T) {
+			configureRequeryPoolTest(t)
+			pt := paramtable.Get()
+			require.NoError(t, pt.Save(pt.QueryNodeCfg.MaxUnsolvedQueueSize.Key, "16"))
+			s := NewScheduler(schedulePolicyNameFIFO).(*scheduler)
+			s.pool.Release()
+			s.pool = conc.NewPool[any](3, conc.WithPreAlloc(true))
+			s.Start()
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release); s.Stop() })
+			started := make(chan struct{}, 4)
+			for i := 0; i < 3; i++ {
+				require.NoError(t, s.Add(newMockTask(mockTaskConfig{
+					ctx: contextutil.WithQueryLabel(context.Background(), label), executeCost: time.Nanosecond,
+					execution: func(context.Context) error { started <- struct{}{}; <-release; return nil },
+				})))
+			}
+			for i := 0; i < 3; i++ {
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("a task kind could not use all three shared workers")
+				}
+			}
+			order := make(chan string, 4)
+			add := func(name, label string, ctx context.Context) *MockTask {
+				task := newMockTask(mockTaskConfig{
+					ctx: contextutil.WithQueryLabel(ctx, label), executeCost: time.Nanosecond,
+					execution: func(context.Context) error { order <- name; return nil },
+				}).(*MockTask)
+				require.NoError(t, s.Add(task))
+				return task
+			}
+			add("regular", metrics.QueryLabel, context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			canceled := add("canceled", metrics.ReQueryLabel, ctx)
+			cancel()
+			add("requery1", metrics.ReQueryLabel, context.Background())
+			add("requery2", metrics.ReQueryLabel, context.Background())
+			select {
+			case name := <-order:
+				t.Fatalf("task %s exceeded shared worker capacity", name)
+			default:
+			}
+			// Only one worker becomes available; the other two remain occupied.
+			release <- struct{}{}
+			for _, expected := range []string{"requery1", "requery2", "regular"} {
+				select {
+				case name := <-order:
+					require.Equal(t, expected, name)
+				case <-time.After(5 * time.Second):
+					t.Fatal("queued task did not execute")
+				}
+			}
+			require.ErrorIs(t, canceled.Wait(), context.Canceled)
+			require.Eventually(t, func() bool { return s.GetWaitingTaskTotal() == 0 }, time.Second, time.Millisecond)
+		})
+	}
 }
